@@ -18,4 +18,4 @@ jobs:
           name: PixelPerch-Windows
           path: target/release/pixelperch.exe
           if-no-files-found: error
-      - run: cargo test --quiet music::
+      - run: 'cargo test --quiet music::'
