@@ -4,4 +4,5 @@
 /.superpowers
 *.pfx
 /dist
+music-debug.log
 __pycache__/

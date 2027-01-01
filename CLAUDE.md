@@ -515,7 +515,8 @@ it.
 raw BGRA pictures into the folder named in `NP_SHOTS`; `shot::tab` draws a whole
 tab, `shot::landscape` and `shot::app_icon` stand in for real pictures. This is
 the safest way to check a change, and the README's pictures are made like this.
-Never put real content of anybody's PC into pictures, tests or logs.
+Never put real content of anybody's PC into pictures, tests or logs. The
+media-detection diagnostic build's local log is the exception described below.
 
 Draw a changed tab at the usual width and at the narrowest one (`NP_WIDTH=520`,
 `layout::OPEN_WIDTH_MIN`), and with long values. A hanging island's contents are
@@ -662,12 +663,20 @@ New in 1.4.0 (2026-12-22):
   Music follows Windows media sessions (GSMTC). A playing `[music] player` wins,
   then the most recently started player, with Windows' current tab breaking ties.
   A manual choice stays until another starts. A missing title needn't hide controls.
-  One MTA worker waits for events, not a poll. Errors get another look after 1,
+  One WinRT MTA worker waits for events, not a poll. Async waits are limited to
+  five seconds each. Errors get another look after 1,
   3, 10 and 30 seconds; opening an empty tab can start that over. Late pictures
-  have their own short retries. A failed scan keeps the old sessions; zero from
-  a successful scan clears them. Rate-limited debug logs give operation, HRESULT,
-  counts, status and app IDs, not songs. Compare each player with Windows media
-  controls: a notification alone doesn't mean Windows exposes a session.
+  have their own short retries. If enumeration fails or is empty, try Windows'
+  current session. Without that, a failed scan keeps the previous sessions and
+  a successful empty scan clears them. Unknown status is a last resort, not a
+  reason to skip an otherwise readable session. The UI drains startup events
+  after attaching the window, and opening the empty tab forces a fresh snapshot.
+  On this diagnostic branch, non-Store builds append `music-debug.log` beside
+  the exe and also in `data` for portable copies. Each file resets at 256 KiB.
+  It includes refresh causes (repeats counted together), HRESULTs, app IDs,
+  status, selection, title and artist. Redact it before sharing. Compare each
+  player with Windows media controls: a notification alone doesn't mean Windows
+  exposes a session.
 - **Search:** an open app comes forward instead of starting twice
   (`search/running.rs`, #250); editors, browsers, File Explorer and Terminal open a
   new window (more with `[search] new_window`), and open windows are listed below

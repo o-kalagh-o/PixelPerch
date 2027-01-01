@@ -5,6 +5,7 @@
 //! `AppEvent::Media` snapshots and calls `act` for buttons (non-blocking).
 
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, Weak};
@@ -14,13 +15,17 @@ use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager as Manager,
+    GlobalSystemMediaTransportControlsSessionPlaybackInfo as PlaybackInfo,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
 use windows::Storage::Streams::DataReader;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::Foundation::{E_POINTER, ERROR_TIMEOUT};
 use windows::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount64};
-use windows::core::Result;
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+use windows::core::{Error, Result, RuntimeType};
+use windows_future::{AsyncOperationCompletedHandler, AsyncStatus, IAsyncOperation};
 
+use super::debug::{self, Trace, Triggers};
 use super::newsong::NewSong;
 use super::timeline::{ART_RETRIES, Playback, SessionState, art_retry_due, automatic, choose_art, held};
 use super::{MediaSnapshot, MusicAction};
@@ -42,7 +47,7 @@ pub fn set_player(player: &str) {
         changed
     });
     if changed && let Some(shared) = LIVE.lock().ok().and_then(|live| live.as_ref()?.upgrade()) {
-        shared.request();
+        shared.request("player");
     }
 }
 
@@ -104,13 +109,17 @@ struct Shared {
     tx: EventSender,
     shown: Mutex<Shown>,
     wake: SyncSender<()>,
-    open: AtomicBool,
+    pending: Mutex<Triggers>,
     switch_from: Mutex<Option<Session>>,
 }
 
 impl Shared {
-    fn request(&self) {
-        let _ = self.wake.try_send(());
+    fn request(&self, reason: &'static str) {
+        if let Ok(mut pending) = self.pending.lock() {
+            let count = pending.entry(reason).or_default();
+            *count = count.saturating_add(1);
+            let _ = self.wake.try_send(());
+        }
     }
 }
 
@@ -137,7 +146,7 @@ impl MusicService {
     pub fn start(tx: EventSender) -> Self {
         let (wake, requests) = mpsc::sync_channel(1);
         let shared = Arc::new(Shared {
-            tx, wake, shown: Mutex::default(), open: AtomicBool::new(false), switch_from: Mutex::default(),
+            tx, wake, shown: Mutex::default(), pending: Mutex::default(), switch_from: Mutex::default(),
         });
         let weak = Arc::downgrade(&shared);
         if let Ok(mut live) = LIVE.lock() {
@@ -146,14 +155,14 @@ impl MusicService {
         let spawned = std::thread::Builder::new().name("music".into()).spawn(move || run(weak, requests));
         if let Err(error) = spawned {
             log::debug(&format!("music thread failed: {error}"));
+            debug::record(format_args!("music thread failed: {error}"));
         }
-        shared.request();
+        shared.request("startup");
         MusicService { shared }
     }
 
     pub fn recheck(&self) {
-        self.shared.open.store(true, Ordering::Release);
-        self.shared.request();
+        self.shared.request("open");
     }
 
     /// Sends a button press to the shown session. Never blocks the caller.
@@ -161,7 +170,7 @@ impl MusicService {
         if a == MusicAction::Switch {
             if let Ok(mut from) = self.shared.switch_from.lock() {
                 *from = self.shared.shown.lock().ok().and_then(|shown| shown.session.clone());
-                self.shared.request();
+                self.shared.request("switch");
             }
             return;
         }
@@ -226,6 +235,7 @@ impl Retry {
 
 #[derive(Default)]
 struct Report {
+    trace: Trace,
     last: HashMap<&'static str, Instant>,
     failed: bool,
     lost_manager: bool,
@@ -242,6 +252,7 @@ impl Report {
     fn read<T>(&mut self, operation: &'static str, result: Result<T>) -> Option<T> {
         result.map_err(|error| {
             self.failed = true;
+            let _ = write!(self.trace.detail, " {operation} failed ({:?})", error.code());
             self.note(operation, format_args!("failed ({:?})", error.code()));
         }).ok()
     }
@@ -256,6 +267,21 @@ impl Report {
 
 fn disconnected(error: &windows::core::Error) -> bool {
     matches!(error.code().0 as u32, 0x80010108 | 0x800401fd | 0x800706ba | 0x800706be | 0x80000013)
+}
+
+fn wait_for<T: RuntimeType + 'static>(request: IAsyncOperation<T>) -> Result<T> {
+    if request.Status()? == AsyncStatus::Started {
+        let (done, completion) = mpsc::sync_channel(1);
+        request.SetCompleted(&AsyncOperationCompletedHandler::new(move |_, _| {
+            let _ = done.try_send(());
+            Ok(())
+        }))?;
+        if completion.recv_timeout(Duration::from_secs(5)).is_err() && request.Status()? == AsyncStatus::Started {
+            let _ = request.Cancel();
+            return Err(Error::from_hresult(ERROR_TIMEOUT.to_hresult()));
+        }
+    }
+    request.GetResults()
 }
 
 fn run(weak: Weak<Shared>, requests: Receiver<()>) {
@@ -275,16 +301,25 @@ fn run(weak: Weak<Shared>, requests: Receiver<()>) {
             None => {}
         }
         let Some(shared) = weak.upgrade() else { break };
-        let now = Instant::now();
-        retry.begin(now, shared.open.swap(false, Ordering::AcqRel));
+        let mut triggers = shared.pending.lock().map(|mut pending| std::mem::take(&mut *pending)).unwrap_or_default();
         drop(shared);
+        let now = Instant::now();
+        if retry.due.is_some_and(|due| now >= due) {
+            triggers.insert("retry", 1);
+        }
+        let opened = triggers.contains_key("open");
+        if opened { state.last_sent = None; }
+        retry.begin(now, opened);
         if state.art_due.is_some_and(|due| now >= due) {
+            triggers.insert("art", 1);
             state.art_due = None;
         }
+        if triggers.is_empty() { continue; }
         report.failed = false;
         report.lost_manager = false;
         if !initialized {
-            initialized = report.read("CoInitializeEx", unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()).is_some();
+            initialized = report.read("RoInitialize(MTA)", unsafe { RoInitialize(RO_INIT_MULTITHREADED) }).is_some();
+            if initialized { debug::record("RoInitialize(MTA) OK"); }
         }
         if initialized {
             refresh(&weak, &mut state, &mut report);
@@ -295,11 +330,12 @@ fn run(weak: Weak<Shared>, requests: Receiver<()>) {
         if retry.attempt > 0 && !report.failed {
             report.note("recovered", "refresh succeeded");
         }
+        report.trace.finish(triggers);
         retry.finish(Instant::now(), report.failed);
     }
     drop(state);
     if initialized {
-        unsafe { CoUninitialize() };
+        unsafe { RoUninitialize() };
     }
 }
 
@@ -313,19 +349,22 @@ impl<const COUNT: usize> Listeners<COUNT> {
         Self { tokens: [None; COUNT], active: Arc::new(AtomicBool::new(true)) }
     }
 
-    fn listen(&mut self, index: usize, weak: &Weak<Shared>, add: impl FnOnce(Box<dyn Fn() -> Result<()> + Send + Sync>) -> Result<i64>) -> Result<bool> {
+    fn listen(&mut self, index: usize, reason: &'static str, weak: &Weak<Shared>, add: impl FnOnce(Box<dyn Fn() -> Result<()> + Send + Sync>) -> Result<i64>) -> (&'static str, Result<bool>) {
         if self.tokens[index].is_some() {
-            return Ok(false);
+            return (reason, Ok(false));
         }
         let weak = weak.clone();
         let active = self.active.clone();
-        self.tokens[index] = Some(add(Box::new(move || {
+        let token = add(Box::new(move || {
             if active.load(Ordering::Acquire) && let Some(shared) = weak.upgrade() {
-                shared.request();
+                shared.request(reason);
             }
             Ok(())
-        }))?);
-        Ok(true)
+        }));
+        (reason, token.map(|token| {
+            self.tokens[index] = Some(token);
+            true
+        }))
     }
 }
 
@@ -355,17 +394,21 @@ impl Drop for Tracked {
 
 fn init(state: &mut State, weak: &Weak<Shared>, report: &mut Report) -> Option<Manager> {
     if state.manager.is_none() {
-        let manager = report.read("RequestAsync", Manager::RequestAsync().and_then(|request| request.join()))?;
+        debug::record("manager RequestAsync starting");
+        let request = report.read("manager RequestAsync", Manager::RequestAsync())?;
+        let manager = report.read("manager RequestAsync completion", wait_for(request))?;
+        debug::record("manager RequestAsync OK");
         report.note("manager", "created");
         state.manager = Some(Managed { manager, listeners: Listeners::new() });
     }
     let Managed { manager, listeners } = state.manager.as_mut()?;
     for (name, result) in [
-        ("SessionsChanged", listeners.listen(0, weak, |wake| manager.SessionsChanged(&TypedEventHandler::new(move |_, _| wake())))),
-        ("CurrentSessionChanged", listeners.listen(1, weak, |wake| manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| wake())))),
+        listeners.listen(0, "SessionsChanged", weak, |wake| manager.SessionsChanged(&TypedEventHandler::new(move |_, _| wake()))),
+        listeners.listen(1, "CurrentSessionChanged", weak, |wake| manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| wake()))),
     ] {
         if report.manager(name, result) == Some(true) {
             report.note(name, "registered");
+            debug::record(format_args!("manager {name} registered"));
         }
     }
     (!report.lost_manager).then(|| manager.clone())
@@ -374,9 +417,9 @@ fn init(state: &mut State, weak: &Weak<Shared>, report: &mut Report) -> Option<M
 fn subscribe(tracked: &mut Tracked, weak: &Weak<Shared>, report: &mut Report) {
     let Tracked { session, listeners, .. } = tracked;
     for (name, result) in [
-        ("MediaPropertiesChanged", listeners.listen(0, weak, |wake| session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| wake())))),
-        ("PlaybackInfoChanged", listeners.listen(1, weak, |wake| session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| wake())))),
-        ("TimelinePropertiesChanged", listeners.listen(2, weak, |wake| session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| wake())))),
+        listeners.listen(0, "MediaPropertiesChanged", weak, |wake| session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| wake()))),
+        listeners.listen(1, "PlaybackInfoChanged", weak, |wake| session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| wake()))),
+        listeners.listen(2, "TimelinePropertiesChanged", weak, |wake| session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| wake()))),
     ] {
         if report.read(name, result) == Some(true) {
             report.note(name, "registered");
@@ -384,9 +427,12 @@ fn subscribe(tracked: &mut Tracked, weak: &Weak<Shared>, report: &mut Report) {
     }
 }
 
-fn enumerate(manager: &Manager) -> Result<Vec<Session>> {
-    let sessions = manager.GetSessions()?;
-    (0..sessions.Size()?).map(|index| sessions.GetAt(index)).collect()
+fn enumerate(manager: &Manager, report: &mut Report) -> Option<Vec<Session>> {
+    let sessions = report.manager("GetSessions", manager.GetSessions())?;
+    let count = report.manager("GetSessions.Size", sessions.Size())?;
+    let _ = write!(report.trace.detail, " sessions={count}");
+    let list: Vec<_> = (0..count).filter_map(|index| report.read("GetAt", sessions.GetAt(index))).collect();
+    (count == 0 || !list.is_empty()).then_some(list)
 }
 
 fn reconcile(state: &mut State, list: Option<Vec<Session>>) -> bool {
@@ -422,12 +468,29 @@ fn playback(last: &mut Option<(bool, u64)>, reading: Option<bool>, now: u64) -> 
     }
 }
 
-fn status(tracked: &mut Tracked, report: &mut Report, now: u64) -> Playback {
-    let result = tracked.session.GetPlaybackInfo().and_then(|info| info.PlaybackStatus());
-    let vanished = result.as_ref().is_err_and(disconnected);
-    let reading = report.read("PlaybackStatus", result);
+fn status(tracked: &mut Tracked, report: &mut Report, now: u64) -> (Option<Playback>, Option<PlaybackInfo>) {
+    let result = tracked.session.GetPlaybackInfo();
+    let mut vanished = result.as_ref().is_err_and(disconnected);
+    let info = report.read("GetPlaybackInfo", result);
+    let reading = info.as_ref().and_then(|info| {
+        let result = info.PlaybackStatus();
+        vanished |= result.as_ref().is_err_and(disconnected);
+        report.read("PlaybackStatus", result)
+    });
+    let name = match reading {
+        Some(Status::Playing) => "Playing",
+        Some(Status::Paused) => "Paused",
+        Some(Status::Stopped) => "Stopped",
+        Some(Status::Opened) => "Opened",
+        Some(Status::Changing) => "Changing",
+        Some(Status::Closed) => "Closed",
+        _ => "Unknown",
+    };
+    let _ = write!(report.trace.detail, " PlaybackStatus={name}");
     if vanished || reading == Some(Status::Closed) {
         tracked.last_status = None;
+        report.failed = true;
+        return (None, None);
     }
     let playing = match reading {
         Some(Status::Playing) => Some(true),
@@ -440,27 +503,55 @@ fn status(tracked: &mut Tracked, report: &mut Report, now: u64) -> Playback {
     if playing == Some(true) && !matches!(tracked.last_status, Some((true, _))) {
         tracked.last_active_ms = now;
     }
-    playback(&mut tracked.last_status, playing, now)
+    (Some(playback(&mut tracked.last_status, playing, now)), info)
+}
+
+fn with_current<T: Clone>(list: Option<Vec<T>>, current: Option<&T>) -> Option<Vec<T>> {
+    match (list, current) {
+        (Some(list), _) if !list.is_empty() => Some(list),
+        (_, Some(session)) => Some(vec![session.clone()]),
+        (list, None) => list,
+    }
+}
+
+fn fallback(unknown: &mut Vec<usize>, current: Option<usize>) -> Option<usize> {
+    let index = unknown.iter().position(|index| Some(*index) == current).unwrap_or(0);
+    (!unknown.is_empty()).then(|| unknown.remove(index))
 }
 
 fn refresh(weak: &Weak<Shared>, state: &mut State, report: &mut Report) {
     let Some(manager) = init(state, weak, report) else { return };
-    let list = report.manager("GetSessions", enumerate(&manager));
-    if !reconcile(state, list) { return; }
+    let list = enumerate(&manager, report);
+    let current = match manager.GetCurrentSession() {
+        Err(error) if error.code() == E_POINTER => None,
+        result => report.manager("GetCurrentSession", result),
+    };
+    if current.is_some() && list.as_ref().is_none_or(Vec::is_empty) {
+        report.trace.detail.push_str(" using GetCurrentSession");
+    }
+    if !reconcile(state, with_current(list, current.as_ref())) { return; }
     report.note("sessions", state.sessions.len());
     if state.sessions.is_empty() {
+        report.trace.detail.push_str(" current=none chosen=none UI=empty");
         publish(weak, state, None);
         return;
     }
 
     let now = now_ms();
     let mut states = Vec::with_capacity(state.sessions.len());
-    for tracked in &mut state.sessions {
+    let mut infos = Vec::with_capacity(state.sessions.len());
+    let mut unknown = Vec::new();
+    for (index, tracked) in state.sessions.iter_mut().enumerate() {
+        let _ = write!(report.trace.detail, " [{index}]");
         subscribe(tracked, weak, report);
         if tracked.id.is_empty() && let Some(id) = report.read("SourceAppUserModelId", tracked.session.SourceAppUserModelId()) {
             tracked.id = id.to_string_lossy();
         }
-        let playback = status(tracked, report, now);
+        let _ = write!(report.trace.detail, " SourceAppUserModelId={:?}", tracked.id);
+        let (reading, info) = status(tracked, report, now);
+        if reading == Some(Playback::Unknown) { unknown.push(index); }
+        infos.push(info);
+        let playback = reading.unwrap_or(Playback::Unknown);
         states.push(SessionState { id: tracked.id.clone(), playback, last_active_ms: tracked.last_active_ms });
     }
     if let Ok(mut seen) = SEEN.lock() {
@@ -471,12 +562,13 @@ fn refresh(weak: &Weak<Shared>, state: &mut State, report: &mut Report) {
         }
     }
     report.note("playback", format_args!("{:?}", states));
-    let current = match manager.GetCurrentSession() {
-        Err(error) if error.code().0 as u32 == 0x80004003 => None,
-        result => report.manager("GetCurrentSession", result),
-    };
     let index_of = |session: &Session| state.sessions.iter().position(|tracked| tracked.session == *session);
-    let current = current.as_ref().and_then(index_of);
+    let current = current.as_ref().and_then(|session| {
+        let index = index_of(session);
+        if index.is_none() { report.trace.detail.push_str(" GetCurrentSession not in list"); }
+        index
+    });
+    let _ = write!(report.trace.detail, " current={current:?}");
     let player = PLAYER.lock().map(|player| player.clone()).unwrap_or_default();
     if let Some(from) = weak.upgrade().and_then(|shared| shared.switch_from.lock().ok()?.take()) {
         let next = index_of(&from).map_or(0, |index| (index + 1) % states.len());
@@ -488,15 +580,18 @@ fn refresh(weak: &Weak<Shared>, state: &mut State, report: &mut Report) {
     }
     let mut pick = hand.filter(|index| states[*index].playback != Playback::Unknown)
         .or_else(|| automatic(&states, &player, current));
-    while let Some(index) = pick {
-        if let Some(built) = snapshot(state, index, states[index].playback, report) {
+    while let Some(index) = pick.or_else(|| fallback(&mut unknown, current)) {
+        let _ = write!(report.trace.detail, " candidate={index}");
+        if let Some(built) = snapshot(state, index, states[index].playback, infos[index].as_ref(), report) {
             report.note("chosen", &states[index].id);
+            let _ = write!(report.trace.detail, " chosen={index} {:?} UI=media", states[index].id);
             publish(weak, state, Some(built));
             return;
         }
         states[index].playback = Playback::Unknown;
-        pick = automatic(&states, &player, current).filter(|next| states[*next].playback.playing());
+        pick = automatic(&states, &player, current);
     }
+    report.trace.detail.push_str(" chosen=none UI=unchanged");
 }
 
 fn publish(weak: &Weak<Shared>, state: &mut State, built: Option<(MediaSnapshot, i64)>) {
@@ -565,31 +660,24 @@ fn parse_timeline(start: i64, end: i64, min_seek: i64, max_seek: i64, pos: i64) 
     (pos_ms, dur_ms, origin)
 }
 
-fn snapshot(st: &mut State, index: usize, playback: Playback, report: &mut Report) -> Option<(MediaSnapshot, i64)> {
+fn snapshot(st: &mut State, index: usize, playback: Playback, info: Option<&PlaybackInfo>, report: &mut Report) -> Option<(MediaSnapshot, i64)> {
     let tracked = &st.sessions[index];
     let session = &tracked.session;
-    let metadata = session.TryGetMediaPropertiesAsync().and_then(|request| request.join());
+    let metadata = session.TryGetMediaPropertiesAsync().and_then(wait_for);
     let props = report.read("TryGetMediaPropertiesAsync", metadata);
-    let result = session.GetPlaybackInfo();
-    let vanished = result.as_ref().is_err_and(disconnected);
-    let info = report.read("GetPlaybackInfo", result);
-    if vanished || (props.is_none() && info.is_none()) {
-        return None;
-    }
-    if let Some(info) = &info && report.read("check playback", info.PlaybackStatus()) == Some(Status::Closed) {
-        report.failed = true;
+    if props.is_none() && info.is_none() {
         return None;
     }
     let title = props.as_ref().and_then(|props| report.read("Title", props.Title())).map(|text| text.to_string_lossy()).unwrap_or_default();
     let artist = props.as_ref().and_then(|props| report.read("Artist", props.Artist())).map(|text| text.to_string_lossy()).unwrap_or_default();
+    let _ = write!(report.trace.detail, " title={title:?} artist={artist:?}");
     let album = props.as_ref().and_then(|props| report.read("AlbumTitle", props.AlbumTitle())).map(|text| text.to_string_lossy()).unwrap_or_default();
     let (artist, album) = artist_and_album(&tracked.id, &artist, &album);
-    let raw_rate = info.as_ref().and_then(|p| p.PlaybackRate().ok()).and_then(|r| r.Value().ok()).unwrap_or(1.0);
+    let raw_rate = info.and_then(|p| p.PlaybackRate().ok()).and_then(|r| r.Value().ok()).unwrap_or(1.0);
     let rate = if raw_rate.is_finite() && raw_rate > 0.0 { raw_rate } else { 1.0 };
     // Only a clear no: a player that doesn't say keeps a bar to drag.
-    let no_seek = info.as_ref().and_then(|p| p.Controls().ok()).and_then(|c| c.IsPlaybackPositionEnabled().ok()) == Some(false);
+    let no_seek = info.and_then(|p| p.Controls().ok()).and_then(|c| c.IsPlaybackPositionEnabled().ok()) == Some(false);
     let timeline = session.GetTimelineProperties();
-    let vanished = timeline.as_ref().is_err_and(disconnected);
     let (position_ms, duration_ms, start_ticks, updated_at_ms) = match report.read("GetTimelineProperties", timeline) {
         Some(tl) => {
             let start = tl.StartTime().map(|d| d.duration).unwrap_or(0);
@@ -601,7 +689,6 @@ fn snapshot(st: &mut State, index: usize, playback: Playback, report: &mut Repor
             let (pos_ms, dur_ms, origin) = parse_timeline(start, end, min_seek, max_seek, pos);
             (pos_ms, dur_ms, origin, datetime_to_tick_ms(upd))
         }
-        None if vanished => return None,
         None => (0, 0, 0, now_ms()),
     };
     let app_id = tracked.id.clone();
@@ -659,13 +746,13 @@ fn settle(songs: &mut NewSong, told: MediaSnapshot, now: u64) -> MediaSnapshot {
 }
 
 fn read_thumbnail(props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties) -> Option<Vec<u8>> {
-    let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.join().ok()?;
+    let stream = wait_for(props.Thumbnail().ok()?.OpenReadAsync().ok()?).ok()?;
     let size = stream.Size().ok()?;
     if size == 0 || size > MAX_ART_BYTES as u64 {
         return None;
     }
     let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0).ok()?).ok()?;
-    let n = reader.LoadAsync(size as u32).ok()?.join().ok()?;
+    let n = wait_for(reader.LoadAsync(size as u32).ok()?).ok()?;
     let mut buf = vec![0u8; n as usize];
     reader.ReadBytes(&mut buf).ok()?;
     Some(buf)
@@ -676,6 +763,23 @@ mod tests {
     use super::*;
 
     const APPLE: &str = "AppleInc.AppleMusicWin_nzyj5cx40ttqa!App";
+
+    #[test]
+    fn windows_current_session_can_stand_in_for_an_empty_or_failed_scan() {
+        assert_eq!(with_current(None, Some(&7)), Some(vec![7]));
+        assert_eq!(with_current(Some(vec![]), Some(&7)), Some(vec![7]));
+        assert_eq!(with_current(Some(vec![3, 7]), Some(&7)), Some(vec![3, 7]));
+        assert_eq!(with_current::<u32>(None, None), None);
+        assert_eq!(with_current::<u32>(Some(vec![]), None), Some(vec![]));
+    }
+
+    #[test]
+    fn unknown_status_tries_the_current_session_then_each_other_candidate_once() {
+        let mut candidates = vec![1, 3];
+        assert_eq!(fallback(&mut candidates, Some(3)), Some(3));
+        assert_eq!(fallback(&mut candidates, Some(3)), Some(1));
+        assert_eq!(fallback(&mut candidates, Some(3)), None);
+    }
 
     #[test]
     fn a_missing_status_only_borrows_this_sessions_recent_reading() {

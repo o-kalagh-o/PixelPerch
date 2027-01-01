@@ -42,7 +42,7 @@ pub fn known(folder: &GUID) -> Option<PathBuf> {
 }
 
 /// Where it was installed before.
-fn installed() -> Option<PathBuf> {
+pub(crate) fn installed() -> Option<PathBuf> {
     let mut buf = [0u16; 1024];
     let mut len = size_of_val(&buf) as u32;
     let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, APPS_KEY, w!("InstallLocation"), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut len)) };

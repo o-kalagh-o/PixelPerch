@@ -15,7 +15,7 @@ PC.
 | Your notifications, if Windows gives it access | to show them in the island | not saved |
 | Which app is in front and which run behind it | screen time: names of apps and minutes | 14 days, or up to 2 years if you choose so in Settings, Tabs (on a PC used on less than three days in four weeks: as many days of use), until you delete it |
 | Wi-Fi networks nearby, when you open their list | to show and join them. Windows counts this as your location and asks you first | not saved |
-| What plays on your PC | the music tab, and the dock's own Start if you use it | not saved |
+| What plays on your PC | the music tab, and the dock's own Start if you use it | not saved except in the media-detection diagnostic build described below |
 | Your Windows account's name and picture, and the address of a Microsoft account | to show them in the dock's own Start, if you use it | not saved |
 | Your desktop's picture | for the colours of the "Wallpaper" theme, and at the top of the dock's own Start | not saved |
 | Notes and reminders you write | to show them and remind you | until you delete them; reminders until a week after their time |
@@ -27,6 +27,12 @@ PC.
 
 All of it is in the app's own data folder on your PC, and so are your settings,
 with the place you typed for the weather.
+
+The **media-detection diagnostic build** (not the Store copy) also writes
+`music-debug.log` next to the program and, for portable copies, in `data`.
+It records timestamps, player IDs, playback status, title, artist and errors.
+Each file starts over at 256 KiB. Nothing uploads it automatically. Quit the
+app and delete the logs to remove them; redact private details before sharing.
 
 In the copy from the Microsoft Store, text that is kept (clipboard, notes,
 reminders, screen time, the shelf, Search and the count of days) is encrypted for your Windows

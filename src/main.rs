@@ -136,6 +136,7 @@ fn run() -> Result<()> {
         }
         let app = app::App::new(cfg, cfg_text, tx, rx, mutex)?;
         window::overlay::attach(hwnd, Box::new(app));
+        let _ = PostMessageW(Some(hwnd), events::WM_APP_EVENT, WPARAM(0), LPARAM(0));
         if launch::opens_settings(args, false) {
             let _ = PostMessageW(Some(hwnd), events::WM_APP_SHOW, WPARAM(1), LPARAM(0));
         }
