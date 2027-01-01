@@ -2,7 +2,7 @@ name: Fork Windows build
 
 on:
   push:
-    branches: [fix/media-detection]
+    branches: ['fix/media-detection']
 
 permissions:
   contents: read
