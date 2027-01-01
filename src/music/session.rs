@@ -4,7 +4,11 @@
 //! All WinRT work happens on threadpool/MTA threads; the UI thread only gets
 //! `AppEvent::Media` snapshots and calls `act` for buttons (non-blocking).
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
@@ -13,12 +17,12 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
 use windows::Storage::Streams::DataReader;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount64};
 use windows::core::Result;
 
 use super::newsong::NewSong;
-use super::timeline::{ART_RETRIES, SessionState, art_retry_due, choose_art, held, pick_session, prefer};
+use super::timeline::{ART_RETRIES, Playback, SessionState, art_retry_due, automatic, choose_art, held};
 use super::{MediaSnapshot, MusicAction};
 use crate::events::{AppEvent, EventSender};
 use crate::log;
@@ -37,17 +41,8 @@ pub fn set_player(player: &str) {
         *p = player.to_string();
         changed
     });
-    let live = LIVE.lock().ok().and_then(|l| l.clone());
-    if let (true, Some(weak)) = (changed, live) {
-        let spawned = std::thread::Builder::new().name("music-pick".into()).spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
-            refresh(&weak);
-        });
-        if let Err(e) = spawned {
-            log::debug(&format!("music: {e}"));
-        }
+    if changed && let Some(shared) = LIVE.lock().ok().and_then(|live| live.as_ref()?.upgrade()) {
+        shared.request();
     }
 }
 
@@ -71,24 +66,24 @@ const TICKS_PER_MS: i64 = 10_000;
 struct Tracked {
     session: Session,
     id: String,
-    playing: bool,
+    last_status: Option<(bool, u64)>,
     last_active_ms: u64,
-    tokens: [i64; 3],
+    listeners: Listeners<3>,
     songs: NewSong,
 }
 
 #[derive(Default)]
 struct State {
-    manager: Option<Manager>,
+    manager: Option<Managed>,
     sessions: Vec<Tracked>,
     /// The track the picture is for.
-    art_key: Option<(String, String)>,
+    art_key: Option<(Session, String, String)>,
     art: Option<Arc<Vec<u8>>>,
     /// The last track's picture: a browser gives it a little longer.
     art_before: Option<Arc<Vec<u8>>>,
     /// Late-art lookups made for this track, and whether one is on its way.
     art_tries: u8,
-    art_pending: bool,
+    art_due: Option<Instant>,
     last_sent: Option<Option<MediaSnapshot>>,
     /// The player switched to by hand, and when (#261).
     hand: Option<(Session, u64)>,
@@ -107,8 +102,16 @@ struct Shown {
 
 struct Shared {
     tx: EventSender,
-    state: Mutex<State>,
     shown: Mutex<Shown>,
+    wake: SyncSender<()>,
+    open: AtomicBool,
+    switch_from: Mutex<Option<Session>>,
+}
+
+impl Shared {
+    fn request(&self) {
+        let _ = self.wake.try_send(());
+    }
 }
 
 pub struct MusicService {
@@ -132,29 +135,35 @@ fn datetime_to_tick_ms(universal: i64) -> u64 {
 
 impl MusicService {
     pub fn start(tx: EventSender) -> Self {
-        let shared = Arc::new(Shared { tx, state: Mutex::new(State::default()), shown: Mutex::new(Shown::default()) });
+        let (wake, requests) = mpsc::sync_channel(1);
+        let shared = Arc::new(Shared {
+            tx, wake, shown: Mutex::default(), open: AtomicBool::new(false), switch_from: Mutex::default(),
+        });
         let weak = Arc::downgrade(&shared);
         if let Ok(mut live) = LIVE.lock() {
             *live = Some(weak.clone());
         }
-        let spawned = std::thread::Builder::new().name("music".into()).spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
-            if let Err(e) = init(&weak) {
-                log::debug(&format!("media sessions unavailable: {e}"));
-            }
-        });
-        if let Err(e) = spawned {
-            log::debug(&format!("music thread failed: {e}"));
+        let spawned = std::thread::Builder::new().name("music".into()).spawn(move || run(weak, requests));
+        if let Err(error) = spawned {
+            log::debug(&format!("music thread failed: {error}"));
         }
+        shared.request();
         MusicService { shared }
+    }
+
+    pub fn recheck(&self) {
+        self.shared.open.store(true, Ordering::Release);
+        self.shared.request();
     }
 
     /// Sends a button press to the shown session. Never blocks the caller.
     pub fn act(&self, a: MusicAction) {
         if a == MusicAction::Switch {
-            return self.switch();
+            if let Ok(mut from) = self.shared.switch_from.lock() {
+                *from = self.shared.shown.lock().ok().and_then(|shown| shown.session.clone());
+                self.shared.request();
+            }
+            return;
         }
         act_on(&self.shared, a);
     }
@@ -178,212 +187,345 @@ fn act_on(shared: &Shared, a: MusicAction) {
     }
 }
 
-impl MusicService {
-    /// Shows the next open player; on its own thread, as it reads them all.
-    fn switch(&self) {
-        let Some(shown) = self.shared.shown.lock().ok().and_then(|s| s.session.clone()) else { return };
-        let weak = Arc::downgrade(&self.shared);
-        let spawned = std::thread::Builder::new().name("music-switch".into()).spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
-            let Some(shared) = weak.upgrade() else { return };
-            if let Ok(mut st) = shared.state.lock() {
-                let at = st.sessions.iter().position(|t| t.session == shown).map_or(0, |i| i + 1);
-                let next = st.sessions.get(at).or(st.sessions.first()).map(|t| t.session.clone());
-                st.hand = next.map(|s| (s, now_ms()));
-            }
-            refresh(&weak);
-        });
-        if let Err(e) = spawned {
-            log::debug(&format!("music switch: {e}"));
-        }
-    }
-}
-
 impl Drop for MusicService {
     fn drop(&mut self) {
-        if let Ok(mut st) = self.shared.state.lock() {
-            for t in st.sessions.drain(..) {
-                unsubscribe(&t);
-            }
-            if let Some(m) = st.manager.take() {
-                drop(m);
-            }
+        if let Ok(mut live) = LIVE.lock()
+            && live.as_ref().is_some_and(|service| service.ptr_eq(&Arc::downgrade(&self.shared)))
+        {
+            *live = None;
         }
     }
 }
 
-fn init(weak: &Weak<Shared>) -> Result<()> {
-    let manager = Manager::RequestAsync()?.join()?;
-    let w = weak.clone();
-    manager.SessionsChanged(&TypedEventHandler::new(move |_, _| {
-        refresh(&w);
-        Ok(())
-    }))?;
-    let w = weak.clone();
-    manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-        refresh(&w);
-        Ok(())
-    }))?;
-    if let Some(shared) = weak.upgrade() {
-        if let Ok(mut st) = shared.state.lock() {
-            st.manager = Some(manager);
+const BACKOFF: [u64; 4] = [1, 3, 10, 30];
+
+#[derive(Default)]
+struct Retry {
+    attempt: usize,
+    due: Option<Instant>,
+}
+
+impl Retry {
+    fn begin(&mut self, now: Instant, opened: bool) {
+        if self.due.is_some_and(|due| now >= due) {
+            self.due = None;
+        } else if opened && self.due.is_none() && self.attempt == BACKOFF.len() {
+            self.attempt = 0;
         }
     }
-    refresh(weak);
-    Ok(())
+
+    fn finish(&mut self, now: Instant, failed: bool) {
+        if !failed {
+            *self = Self::default();
+        } else if self.due.is_none() && let Some(delay) = BACKOFF.get(self.attempt) {
+            self.due = Some(now + Duration::from_secs(*delay));
+            self.attempt += 1;
+        }
+    }
 }
 
-fn subscribe(session: &Session, weak: &Weak<Shared>) -> [i64; 3] {
-    let mk = || {
-        let w = weak.clone();
-        move || refresh(&w)
-    };
-    let a = mk();
-    let b = mk();
-    let c = mk();
-    [
-        session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
-            a();
+#[derive(Default)]
+struct Report {
+    last: HashMap<&'static str, Instant>,
+    failed: bool,
+    lost_manager: bool,
+}
+
+impl Report {
+    fn note(&mut self, operation: &'static str, detail: impl std::fmt::Display) {
+        if self.last.get(operation).is_none_or(|last| last.elapsed() >= Duration::from_secs(10)) {
+            self.last.insert(operation, Instant::now());
+            log::debug(&format!("media {operation}: {detail}"));
+        }
+    }
+
+    fn read<T>(&mut self, operation: &'static str, result: Result<T>) -> Option<T> {
+        result.map_err(|error| {
+            self.failed = true;
+            self.note(operation, format_args!("failed ({:?})", error.code()));
+        }).ok()
+    }
+
+    fn manager<T>(&mut self, operation: &'static str, result: Result<T>) -> Option<T> {
+        if let Err(error) = &result {
+            self.lost_manager |= disconnected(error);
+        }
+        self.read(operation, result)
+    }
+}
+
+fn disconnected(error: &windows::core::Error) -> bool {
+    matches!(error.code().0 as u32, 0x80010108 | 0x800401fd | 0x800706ba | 0x800706be | 0x80000013)
+}
+
+fn run(weak: Weak<Shared>, requests: Receiver<()>) {
+    let mut state = State::default();
+    let mut retry = Retry::default();
+    let mut report = Report::default();
+    let mut initialized = false;
+    loop {
+        let deadline = retry.due.into_iter().chain(state.art_due).min();
+        match deadline {
+            Some(due) => {
+                if requests.recv_timeout(due.saturating_duration_since(Instant::now())) == Err(RecvTimeoutError::Disconnected) {
+                    break;
+                }
+            }
+            None if requests.recv().is_err() => break,
+            None => {}
+        }
+        let Some(shared) = weak.upgrade() else { break };
+        let now = Instant::now();
+        retry.begin(now, shared.open.swap(false, Ordering::AcqRel));
+        drop(shared);
+        if state.art_due.is_some_and(|due| now >= due) {
+            state.art_due = None;
+        }
+        report.failed = false;
+        report.lost_manager = false;
+        if !initialized {
+            initialized = report.read("CoInitializeEx", unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()).is_some();
+        }
+        if initialized {
+            refresh(&weak, &mut state, &mut report);
+        }
+        if report.lost_manager {
+            state.manager = None;
+        }
+        if retry.attempt > 0 && !report.failed {
+            report.note("recovered", "refresh succeeded");
+        }
+        retry.finish(Instant::now(), report.failed);
+    }
+    drop(state);
+    if initialized {
+        unsafe { CoUninitialize() };
+    }
+}
+
+struct Listeners<const COUNT: usize> {
+    tokens: [Option<i64>; COUNT],
+    active: Arc<AtomicBool>,
+}
+
+impl<const COUNT: usize> Listeners<COUNT> {
+    fn new() -> Self {
+        Self { tokens: [None; COUNT], active: Arc::new(AtomicBool::new(true)) }
+    }
+
+    fn listen(&mut self, index: usize, weak: &Weak<Shared>, add: impl FnOnce(Box<dyn Fn() -> Result<()> + Send + Sync>) -> Result<i64>) -> Result<bool> {
+        if self.tokens[index].is_some() {
+            return Ok(false);
+        }
+        let weak = weak.clone();
+        let active = self.active.clone();
+        self.tokens[index] = Some(add(Box::new(move || {
+            if active.load(Ordering::Acquire) && let Some(shared) = weak.upgrade() {
+                shared.request();
+            }
             Ok(())
-        })),
-        session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-            b();
-            Ok(())
-        })),
-        session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
-            c();
-            Ok(())
-        })),
-    ]
-    .map(|r| r.unwrap_or(0))
+        }))?);
+        Ok(true)
+    }
 }
 
-fn unsubscribe(t: &Tracked) {
-    let [a, b, c] = t.tokens;
-    let _ = t.session.RemoveMediaPropertiesChanged(a);
-    let _ = t.session.RemovePlaybackInfoChanged(b);
-    let _ = t.session.RemoveTimelinePropertiesChanged(c);
+struct Managed {
+    manager: Manager,
+    listeners: Listeners<2>,
 }
 
-fn is_playing(s: &Session) -> bool {
-    s.GetPlaybackInfo().and_then(|p| p.PlaybackStatus()).map(|st| st == Status::Playing).unwrap_or(false)
+impl Drop for Managed {
+    fn drop(&mut self) {
+        self.listeners.active.store(false, Ordering::Release);
+        let [sessions, current] = self.listeners.tokens;
+        if let Some(token) = sessions { let _ = self.manager.RemoveSessionsChanged(token); }
+        if let Some(token) = current { let _ = self.manager.RemoveCurrentSessionChanged(token); }
+    }
 }
 
-/// Re-reads all sessions, picks one, and sends a snapshot if anything changed.
-fn refresh(weak: &Weak<Shared>) {
-    let Some(shared) = weak.upgrade() else { return };
-    let Ok(mut st) = shared.state.lock() else { return };
-    let Some(manager) = st.manager.clone() else { return };
-    let now = now_ms();
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        self.listeners.active.store(false, Ordering::Release);
+        let [media, playback, timeline] = self.listeners.tokens;
+        if let Some(token) = media { let _ = self.session.RemoveMediaPropertiesChanged(token); }
+        if let Some(token) = playback { let _ = self.session.RemovePlaybackInfoChanged(token); }
+        if let Some(token) = timeline { let _ = self.session.RemoveTimelinePropertiesChanged(token); }
+    }
+}
 
-    // Sync the tracked list with the manager's sessions.
-    let list: Vec<Session> = manager.GetSessions().map(|v| v.into_iter().collect()).unwrap_or_default();
-    let mut kept = Vec::with_capacity(list.len());
-    let mut old = std::mem::take(&mut st.sessions);
-    for s in list {
-        let t = match old.iter().position(|t| t.session == s) {
-            Some(i) => old.swap_remove(i),
+fn init(state: &mut State, weak: &Weak<Shared>, report: &mut Report) -> Option<Manager> {
+    if state.manager.is_none() {
+        let manager = report.read("RequestAsync", Manager::RequestAsync().and_then(|request| request.join()))?;
+        report.note("manager", "created");
+        state.manager = Some(Managed { manager, listeners: Listeners::new() });
+    }
+    let Managed { manager, listeners } = state.manager.as_mut()?;
+    for (name, result) in [
+        ("SessionsChanged", listeners.listen(0, weak, |wake| manager.SessionsChanged(&TypedEventHandler::new(move |_, _| wake())))),
+        ("CurrentSessionChanged", listeners.listen(1, weak, |wake| manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| wake())))),
+    ] {
+        if report.manager(name, result) == Some(true) {
+            report.note(name, "registered");
+        }
+    }
+    (!report.lost_manager).then(|| manager.clone())
+}
+
+fn subscribe(tracked: &mut Tracked, weak: &Weak<Shared>, report: &mut Report) {
+    let Tracked { session, listeners, .. } = tracked;
+    for (name, result) in [
+        ("MediaPropertiesChanged", listeners.listen(0, weak, |wake| session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| wake())))),
+        ("PlaybackInfoChanged", listeners.listen(1, weak, |wake| session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| wake())))),
+        ("TimelinePropertiesChanged", listeners.listen(2, weak, |wake| session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| wake())))),
+    ] {
+        if report.read(name, result) == Some(true) {
+            report.note(name, "registered");
+        }
+    }
+}
+
+fn enumerate(manager: &Manager) -> Result<Vec<Session>> {
+    let sessions = manager.GetSessions()?;
+    (0..sessions.Size()?).map(|index| sessions.GetAt(index)).collect()
+}
+
+fn reconcile(state: &mut State, list: Option<Vec<Session>>) -> bool {
+    let Some(list) = list else { return false };
+    let mut previous = std::mem::take(&mut state.sessions);
+    for session in list {
+        let tracked = match previous.iter().position(|old| old.session == session) {
+            Some(index) => previous.swap_remove(index),
             None => Tracked {
-                id: s.SourceAppUserModelId().map(|h| h.to_string_lossy()).unwrap_or_default(),
-                tokens: subscribe(&s, weak),
-                session: s,
-                playing: false,
-                last_active_ms: now,
-                songs: NewSong::default(),
+                session, id: String::new(), last_status: None, last_active_ms: now_ms(),
+                listeners: Listeners::new(), songs: NewSong::default(),
             },
         };
-        kept.push(t);
+        state.sessions.push(tracked);
     }
-    for gone in &old {
-        unsubscribe(gone);
+    if state.sessions.is_empty() {
+        state.hand = None;
+        state.clear_art();
     }
-    for t in &mut kept {
-        let playing = is_playing(&t.session);
-        if playing && !t.playing {
-            t.last_active_ms = now;
+    true
+}
+
+fn playback(last: &mut Option<(bool, u64)>, reading: Option<bool>, now: u64) -> Playback {
+    if let Some(playing) = reading {
+        *last = Some((playing, now));
+        return if playing { Playback::Playing } else { Playback::Paused };
+    }
+    match *last {
+        Some((playing, when)) if now.saturating_sub(when) <= 5_000 => {
+            if playing { Playback::Recent } else { Playback::Paused }
         }
-        t.playing = playing;
+        _ => Playback::Unknown,
     }
-    st.sessions = kept;
+}
+
+fn status(tracked: &mut Tracked, report: &mut Report, now: u64) -> Playback {
+    let result = tracked.session.GetPlaybackInfo().and_then(|info| info.PlaybackStatus());
+    let vanished = result.as_ref().is_err_and(disconnected);
+    let reading = report.read("PlaybackStatus", result);
+    if vanished || reading == Some(Status::Closed) {
+        tracked.last_status = None;
+    }
+    let playing = match reading {
+        Some(Status::Playing) => Some(true),
+        Some(Status::Paused | Status::Stopped) => Some(false),
+        _ => {
+            report.failed = true;
+            None
+        }
+    };
+    if playing == Some(true) && !matches!(tracked.last_status, Some((true, _))) {
+        tracked.last_active_ms = now;
+    }
+    playback(&mut tracked.last_status, playing, now)
+}
+
+fn refresh(weak: &Weak<Shared>, state: &mut State, report: &mut Report) {
+    let Some(manager) = init(state, weak, report) else { return };
+    let list = report.manager("GetSessions", enumerate(&manager));
+    if !reconcile(state, list) { return; }
+    report.note("sessions", state.sessions.len());
+    if state.sessions.is_empty() {
+        publish(weak, state, None);
+        return;
+    }
+
+    let now = now_ms();
+    let mut states = Vec::with_capacity(state.sessions.len());
+    for tracked in &mut state.sessions {
+        subscribe(tracked, weak, report);
+        if tracked.id.is_empty() && let Some(id) = report.read("SourceAppUserModelId", tracked.session.SourceAppUserModelId()) {
+            tracked.id = id.to_string_lossy();
+        }
+        let playback = status(tracked, report, now);
+        states.push(SessionState { id: tracked.id.clone(), playback, last_active_ms: tracked.last_active_ms });
+    }
     if let Ok(mut seen) = SEEN.lock() {
-        for t in &st.sessions {
-            if !t.id.is_empty() && !seen.iter().any(|s| s.eq_ignore_ascii_case(&t.id)) {
-                seen.push(t.id.clone());
+        for item in &states {
+            if !item.id.is_empty() && !seen.iter().any(|id| id.eq_ignore_ascii_case(&item.id)) {
+                seen.push(item.id.clone());
             }
         }
     }
-
-    let current = manager.GetCurrentSession().ok().and_then(|s| st.sessions.iter().position(|t| t.session == s));
-    let current_id = current.map(|i| st.sessions[i].id.clone());
-    let states: Vec<SessionState> = st
-        .sessions
-        .iter()
-        .map(|t| SessionState { id: t.id.clone(), playing: t.playing, last_active_ms: t.last_active_ms })
-        .collect();
-    // Prefer exactly Windows' current session object when ids repeat (browser tabs).
-    let player = PLAYER.lock().map(|p| p.clone()).unwrap_or_default();
-    let hand = st.hand.as_ref().and_then(|(s, since)| held(&states, st.sessions.iter().position(|t| t.session == *s), *since));
+    report.note("playback", format_args!("{:?}", states));
+    let current = match manager.GetCurrentSession() {
+        Err(error) if error.code().0 as u32 == 0x80004003 => None,
+        result => report.manager("GetCurrentSession", result),
+    };
+    let index_of = |session: &Session| state.sessions.iter().position(|tracked| tracked.session == *session);
+    let current = current.as_ref().and_then(index_of);
+    let player = PLAYER.lock().map(|player| player.clone()).unwrap_or_default();
+    if let Some(from) = weak.upgrade().and_then(|shared| shared.switch_from.lock().ok()?.take()) {
+        let next = index_of(&from).map_or(0, |index| (index + 1) % states.len());
+        state.hand = Some((state.sessions[next].session.clone(), now));
+    }
+    let hand = state.hand.as_ref().and_then(|(session, since)| held(&states, index_of(session), *since));
     if hand.is_none() {
-        st.hand = None;
+        state.hand = None;
     }
-    let pick = hand.or_else(|| prefer(&states, &player)).or_else(|| {
-        pick_session(&states, current_id.as_deref()).map(|i| if !states[i].playing && current.is_some() { current.unwrap_or(i) } else { i })
-    });
+    let mut pick = hand.filter(|index| states[*index].playback != Playback::Unknown)
+        .or_else(|| automatic(&states, &player, current));
+    while let Some(index) = pick {
+        if let Some(built) = snapshot(state, index, states[index].playback, report) {
+            report.note("chosen", &states[index].id);
+            publish(weak, state, Some(built));
+            return;
+        }
+        states[index].playback = Playback::Unknown;
+        pick = automatic(&states, &player, current).filter(|next| states[*next].playback.playing());
+    }
+}
 
-    let built = pick.and_then(|i| snapshot(&mut st, i));
-    if let Ok(mut shown) = shared.shown.lock() {
-        *shown = match (&built, pick) {
-            (Some((s, start_ticks)), Some(i)) => Shown {
-                session: Some(st.sessions[i].session.clone()),
-                start_ticks: *start_ticks,
-                duration_ms: s.duration_ms,
-            },
-            _ => Shown::default(),
-        };
-    }
-    let snap = built.map(|(s, _)| s);
-    let retry = snap.is_some() && wants_art_retry(&mut st);
-    let changed = st.last_sent.as_ref() != Some(&snap);
-    if changed {
-        st.last_sent = Some(snap.clone());
-    }
-    drop(st);
-    if changed {
+fn publish(weak: &Weak<Shared>, state: &mut State, built: Option<(MediaSnapshot, i64)>) {
+    let Some(shared) = weak.upgrade() else { return };
+    let Ok(mut shown) = shared.shown.lock() else { return };
+    *shown = match &built {
+        Some((snap, start_ticks)) => Shown {
+            session: Some(state.sessions[snap.player].session.clone()),
+            start_ticks: *start_ticks,
+            duration_ms: snap.duration_ms,
+        },
+        None => Shown::default(),
+    };
+    drop(shown);
+    let snap = built.map(|(snap, _)| snap);
+    if state.last_sent.as_ref() != Some(&snap) {
+        state.last_sent = Some(snap.clone());
         shared.tx.send(AppEvent::Media(snap));
     }
-    if retry {
-        let w = weak.clone();
-        let spawned = std::thread::Builder::new().name("music-art".into()).spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(ART_RETRY_MS));
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
-            if let Some(shared) = w.upgrade()
-                && let Ok(mut st) = shared.state.lock()
-            {
-                st.art_pending = false;
-            }
-            refresh(&w);
-        });
-        if let Err(e) = spawned {
-            log::debug(&format!("art retry thread failed: {e}"));
-            if let Ok(mut st) = shared.state.lock() {
-                st.art_pending = false;
-            }
-        }
-    }
 }
 
-/// Counts a late-art lookup for the shown track, one at a time.
-fn wants_art_retry(st: &mut State) -> bool {
-    let due = !st.art_pending && art_retry_due(st.art_tries);
-    if due {
-        st.art_tries += 1;
-        st.art_pending = true;
+impl State {
+    fn clear_art(&mut self) {
+        self.art_key = None;
+        self.art = None;
+        self.art_before = None;
+        self.art_due = None;
+        self.art_tries = 0;
     }
-    due
 }
 
 /// Apple Music for Windows puts "Artist — Album" in the artist and leaves
@@ -423,20 +565,33 @@ fn parse_timeline(start: i64, end: i64, min_seek: i64, max_seek: i64, pos: i64) 
     (pos_ms, dur_ms, origin)
 }
 
-fn snapshot(st: &mut State, i: usize) -> Option<(MediaSnapshot, i64)> {
-    let t = &st.sessions[i];
-    let props = t.session.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
-    let title = props.Title().map(|h| h.to_string_lossy()).unwrap_or_default();
-    let artist = props.Artist().map(|h| h.to_string_lossy()).unwrap_or_default();
-    let album = props.AlbumTitle().map(|h| h.to_string_lossy()).unwrap_or_default();
-    let (artist, album) = artist_and_album(&t.id, &artist, &album);
-    let info = t.session.GetPlaybackInfo().ok();
+fn snapshot(st: &mut State, index: usize, playback: Playback, report: &mut Report) -> Option<(MediaSnapshot, i64)> {
+    let tracked = &st.sessions[index];
+    let session = &tracked.session;
+    let metadata = session.TryGetMediaPropertiesAsync().and_then(|request| request.join());
+    let props = report.read("TryGetMediaPropertiesAsync", metadata);
+    let result = session.GetPlaybackInfo();
+    let vanished = result.as_ref().is_err_and(disconnected);
+    let info = report.read("GetPlaybackInfo", result);
+    if vanished || (props.is_none() && info.is_none()) {
+        return None;
+    }
+    if let Some(info) = &info && report.read("check playback", info.PlaybackStatus()) == Some(Status::Closed) {
+        report.failed = true;
+        return None;
+    }
+    let title = props.as_ref().and_then(|props| report.read("Title", props.Title())).map(|text| text.to_string_lossy()).unwrap_or_default();
+    let artist = props.as_ref().and_then(|props| report.read("Artist", props.Artist())).map(|text| text.to_string_lossy()).unwrap_or_default();
+    let album = props.as_ref().and_then(|props| report.read("AlbumTitle", props.AlbumTitle())).map(|text| text.to_string_lossy()).unwrap_or_default();
+    let (artist, album) = artist_and_album(&tracked.id, &artist, &album);
     let raw_rate = info.as_ref().and_then(|p| p.PlaybackRate().ok()).and_then(|r| r.Value().ok()).unwrap_or(1.0);
     let rate = if raw_rate.is_finite() && raw_rate > 0.0 { raw_rate } else { 1.0 };
     // Only a clear no: a player that doesn't say keeps a bar to drag.
     let no_seek = info.as_ref().and_then(|p| p.Controls().ok()).and_then(|c| c.IsPlaybackPositionEnabled().ok()) == Some(false);
-    let (position_ms, duration_ms, start_ticks, updated_at_ms) = match t.session.GetTimelineProperties() {
-        Ok(tl) => {
+    let timeline = session.GetTimelineProperties();
+    let vanished = timeline.as_ref().is_err_and(disconnected);
+    let (position_ms, duration_ms, start_ticks, updated_at_ms) = match report.read("GetTimelineProperties", timeline) {
+        Some(tl) => {
             let start = tl.StartTime().map(|d| d.duration).unwrap_or(0);
             let end = tl.EndTime().map(|d| d.duration).unwrap_or(0);
             let min_seek = tl.MinSeekTime().map(|d| d.duration).unwrap_or(0);
@@ -446,24 +601,30 @@ fn snapshot(st: &mut State, i: usize) -> Option<(MediaSnapshot, i64)> {
             let (pos_ms, dur_ms, origin) = parse_timeline(start, end, min_seek, max_seek, pos);
             (pos_ms, dur_ms, origin, datetime_to_tick_ms(upd))
         }
-        Err(_) => (0, 0, 0, now_ms()),
+        None if vanished => return None,
+        None => (0, 0, 0, now_ms()),
     };
-    let playing = t.playing;
-    let app_id = t.id.clone();
+    let app_id = tracked.id.clone();
 
-    let key = (title.clone(), artist.clone());
-    if st.art_key.as_ref() != Some(&key) {
+    let key = (session.clone(), title.clone(), artist.clone());
+    if title.is_empty() {
+        st.clear_art();
+    } else if st.art_key.as_ref() != Some(&key) {
         st.art_before = st.art.take().or(st.art_before.take());
         st.art_key = Some(key);
         st.art_tries = 0;
+        st.art_due = None;
     }
     // Apps often send the title first and the thumbnail a moment later, so
     // it is read again until the last late look.
-    if st.art_tries <= ART_RETRIES {
-        let settled = st.art_tries == ART_RETRIES && !st.art_pending;
-        let read = read_thumbnail(&props).map(Arc::new);
+    if st.art_key.is_some() && st.art_tries <= ART_RETRIES {
+        let settled = st.art_tries == ART_RETRIES && st.art_due.is_none();
+        let read = props.as_ref().and_then(read_thumbnail).map(Arc::new);
         st.art = choose_art(read, st.art.take(), st.art_before.as_ref(), settled);
-        if settled {
+        if st.art_due.is_none() && art_retry_due(st.art_tries) {
+            st.art_tries += 1;
+            st.art_due = Some(Instant::now() + Duration::from_millis(ART_RETRY_MS));
+        } else if settled {
             st.art_tries += 1;
         }
     }
@@ -472,17 +633,29 @@ fn snapshot(st: &mut State, i: usize) -> Option<(MediaSnapshot, i64)> {
         title,
         artist,
         album,
-        playing,
+        playing: playback.playing(),
         position_ms,
         duration_ms,
         updated_at_ms,
         rate,
         art: st.art.clone(),
         no_seek,
-        player: i,
+        player: index,
         players: st.sessions.len(),
     };
-    Some((st.sessions[i].songs.settle(told, now_ms()), start_ticks))
+    let mut snap = settle(&mut st.sessions[index].songs, told, now_ms());
+    snap.player = index;
+    snap.players = st.sessions.len();
+    Some((snap, start_ticks))
+}
+
+fn settle(songs: &mut NewSong, told: MediaSnapshot, now: u64) -> MediaSnapshot {
+    if told.title.is_empty() {
+        *songs = NewSong::default();
+        told
+    } else {
+        songs.settle(told, now)
+    }
 }
 
 fn read_thumbnail(props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties) -> Option<Vec<u8>> {
@@ -503,6 +676,69 @@ mod tests {
     use super::*;
 
     const APPLE: &str = "AppleInc.AppleMusicWin_nzyj5cx40ttqa!App";
+
+    #[test]
+    fn a_missing_status_only_borrows_this_sessions_recent_reading() {
+        let mut last = None;
+        assert_eq!(playback(&mut last, None, 0), Playback::Unknown);
+        assert_eq!(playback(&mut last, Some(true), 100), Playback::Playing);
+        assert_eq!(playback(&mut last, None, 1_100), Playback::Recent);
+        assert_eq!(playback(&mut last, None, 5_101), Playback::Unknown);
+        assert_eq!(playback(&mut last, Some(false), 6_000), Playback::Paused);
+        assert_eq!(playback(&mut last, None, 6_500), Playback::Paused);
+    }
+
+    #[test]
+    fn missing_metadata_keeps_transport_but_not_the_previous_track() {
+        let mut songs = NewSong::default();
+        let old = MediaSnapshot { title: "old".into(), art: Some(Arc::new(vec![1])), ..Default::default() };
+        settle(&mut songs, old, 100);
+        let transport = MediaSnapshot { playing: true, position_ms: 42, player: 1, players: 2, ..Default::default() };
+        let shown = settle(&mut songs, transport, 101);
+        assert!(shown.playing && shown.title.is_empty() && shown.art.is_none());
+        assert_eq!((shown.position_ms, shown.player, shown.players), (42, 1, 2));
+    }
+
+    #[test]
+    fn only_a_successful_empty_scan_clears_the_picture() {
+        let mut state = State { art: Some(Arc::new(vec![1])), last_sent: Some(Some(MediaSnapshot::default())), ..Default::default() };
+        assert!(!reconcile(&mut state, None));
+        assert!(state.art.is_some() && matches!(state.last_sent, Some(Some(_))));
+        assert!(reconcile(&mut state, Some(Vec::new())));
+        assert!(state.art.is_none());
+    }
+
+    #[test]
+    fn a_burst_leaves_one_rerun_and_drop_cancels_the_wait() {
+        let (wake, requests) = mpsc::sync_channel(1);
+        wake.try_send(()).unwrap();
+        requests.recv().unwrap();
+        wake.try_send(()).unwrap();
+        assert!(matches!(wake.try_send(()), Err(mpsc::TrySendError::Full(()))));
+        requests.recv().unwrap();
+        drop(wake);
+        assert_eq!(requests.recv_timeout(Duration::from_secs(30)), Err(RecvTimeoutError::Disconnected));
+    }
+
+    #[test]
+    fn retries_coalesce_stop_and_restart_on_open_or_recovery() {
+        let mut now = Instant::now();
+        let mut retry = Retry::default();
+        for delay in [1, 3, 10, 30] {
+            retry.finish(now, true);
+            retry.finish(now + Duration::from_millis(200), true);
+            now += Duration::from_secs(delay);
+            assert_eq!(retry.due, Some(now));
+            retry.begin(now, false);
+        }
+        retry.finish(now, true);
+        assert_eq!(retry.due, None);
+        retry.begin(now, true);
+        retry.finish(now, true);
+        assert_eq!(retry.due, Some(now + Duration::from_secs(1)));
+        retry.finish(now, false);
+        assert_eq!((retry.attempt, retry.due), (0, None));
+    }
 
     #[test]
     fn timeline_falls_back_to_seek_bounds_when_end_time_is_zero() {

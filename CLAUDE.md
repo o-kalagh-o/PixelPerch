@@ -659,6 +659,15 @@ New in 1.4.0 (2026-12-22):
   The pin in Music (`[music] pin_closed_lyrics`, off at first, #427) keeps lyrics
   over maximised windows while the track has synced lines. The thin line chosen
   for music and fullscreen apps still take precedence.
+  Music follows Windows media sessions (GSMTC). A playing `[music] player` wins,
+  then the most recently started player, with Windows' current tab breaking ties.
+  A manual choice stays until another starts. A missing title needn't hide controls.
+  One MTA worker waits for events, not a poll. Errors get another look after 1,
+  3, 10 and 30 seconds; opening an empty tab can start that over. Late pictures
+  have their own short retries. A failed scan keeps the old sessions; zero from
+  a successful scan clears them. Rate-limited debug logs give operation, HRESULT,
+  counts, status and app IDs, not songs. Compare each player with Windows media
+  controls: a notification alone doesn't mean Windows exposes a session.
 - **Search:** an open app comes forward instead of starting twice
   (`search/running.rs`, #250); editors, browsers, File Explorer and Terminal open a
   new window (more with `[search] new_window`), and open windows are listed below

@@ -2,11 +2,25 @@
 
 use super::MediaSnapshot;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Playback {
+    Playing,
+    Recent,
+    Paused,
+    Unknown,
+}
+
+impl Playback {
+    pub fn playing(self) -> bool {
+        matches!(self, Self::Playing | Self::Recent)
+    }
+}
+
 /// One media session as seen by the picker.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionState {
     pub id: String,
-    pub playing: bool,
+    pub playback: Playback,
     /// When it last started playing or changed track (tick ms).
     pub last_active_ms: u64,
 }
@@ -39,33 +53,30 @@ pub fn steady_position(last_shown: Option<u64>, estimate: u64, playing: bool) ->
 
 /// Which session to show: a playing one (the most recently started), else
 /// the one Windows calls current, else the most recently active.
-pub fn pick_session(list: &[SessionState], current: Option<&str>) -> Option<usize> {
-    let is_current = |s: &SessionState| current.is_some_and(|id| id.eq_ignore_ascii_case(&s.id));
-    // Windows decides between paused players. During playback it only breaks ties.
-    list.iter().enumerate().max_by_key(|(_, s)| {
-        let active = is_current(s);
-        (s.playing, !s.playing && active, s.last_active_ms, active)
-    }).map(|(i, _)| i)
+pub fn pick_session(list: &[SessionState], current: Option<usize>) -> Option<usize> {
+    automatic(list, "", current)
 }
 
-/// The session of the player the user chose (#27), when it has one: among
-/// several of its own (browser tabs), the playing one, else the latest.
-pub fn prefer(list: &[SessionState], player: &str) -> Option<usize> {
-    if player.is_empty() {
-        return None;
-    }
-    list.iter()
-        .enumerate()
-        .filter(|(_, s)| s.id.eq_ignore_ascii_case(player))
-        .max_by_key(|(_, s)| (s.playing, s.last_active_ms))
-        .map(|(i, _)| i)
+pub fn automatic(list: &[SessionState], player: &str, current: Option<usize>) -> Option<usize> {
+    list.iter().enumerate()
+        .filter(|(_, state)| state.playback != Playback::Unknown)
+        .max_by_key(|(index, state)| {
+            let active = Some(*index) == current;
+            (state.playback == Playback::Playing, state.playback.playing(), prefer(state, player),
+                !state.playback.playing() && active, state.last_active_ms, active)
+        })
+        .map(|(index, _)| index)
+}
+
+fn prefer(state: &SessionState, player: &str) -> bool {
+    !player.is_empty() && state.id.eq_ignore_ascii_case(player)
 }
 
 /// The session the user switched to by hand at `since` (#261): it stays until
 /// another one starts to play after that.
 pub fn held(list: &[SessionState], hand: Option<usize>, since: u64) -> Option<usize> {
     let i = hand.filter(|i| *i < list.len())?;
-    let newer = list.iter().enumerate().any(|(j, s)| j != i && s.playing && s.last_active_ms > since);
+    let newer = list.iter().enumerate().any(|(index, state)| index != i && state.playback == Playback::Playing && state.last_active_ms > since);
     (!newer).then_some(i)
 }
 
@@ -95,17 +106,25 @@ mod tests {
     use super::*;
 
     fn session(id: &str, playing: bool, last_active_ms: u64) -> SessionState {
-        SessionState { id: id.into(), playing, last_active_ms }
+        let playback = if playing { Playback::Playing } else { Playback::Paused };
+        SessionState { id: id.into(), playback, last_active_ms }
     }
 
     #[test]
-    fn the_chosen_player_is_shown_even_while_another_plays() {
+    fn a_paused_preference_only_wins_when_nothing_plays() {
         let list = [session("Chrome", true, 50), session("ytm.exe", false, 10), session("ytm.exe", false, 20)];
-        assert_eq!(prefer(&list, "YTM.exe"), Some(2));
-        assert_eq!(prefer(&list, ""), None);
-        assert_eq!(prefer(&list, "Spotify.exe"), None, "not open: the usual rule picks");
-        let both = [session("ytm.exe", false, 90), session("ytm.exe", true, 10)];
-        assert_eq!(prefer(&both, "ytm.exe"), Some(1), "its playing session first");
+        assert_eq!(automatic(&list, "YTM.exe", Some(2)), Some(0));
+        assert_eq!(automatic(&list[1..], "YTM.exe", None), Some(1));
+        assert_eq!(held(&list, Some(2), 60), Some(2));
+    }
+
+    #[test]
+    fn confirmed_playback_beats_cached_or_unknown_status_even_with_no_id() {
+        let mut list = [session("preferred", true, 100), session("", true, 1)];
+        list[0].playback = Playback::Recent;
+        assert_eq!(automatic(&list, "preferred", Some(0)), Some(1));
+        list[0].playback = Playback::Unknown;
+        assert_eq!(automatic(&list[..1], "preferred", Some(0)), None);
     }
 
     #[test]
@@ -179,13 +198,21 @@ mod tests {
     }
 
     fn s(id: &str, playing: bool, at: u64) -> SessionState {
-        SessionState { id: id.into(), playing, last_active_ms: at }
+        session(id, playing, at)
     }
 
     #[test]
     fn picker_prefers_playing_session_over_windows_current() {
         let list = [s("spotify", false, 50), s("chrome", true, 10)];
-        assert_eq!(pick_session(&list, Some("spotify")), Some(1));
+        assert_eq!(pick_session(&list, Some(0)), Some(1));
+    }
+
+    #[test]
+    fn automatic_selection_uses_configured_playing_then_any_playing_then_fallback() {
+        let list = [session("preferred", false, 90), session("preferred", true, 10), session("other", true, 80)];
+        assert_eq!(automatic(&list, "preferred", None), Some(1));
+        assert_eq!(automatic(&list, "missing", None), Some(2));
+        assert_eq!(automatic(&list[..1], "preferred", None), Some(0));
     }
 
     #[test]
@@ -197,7 +224,7 @@ mod tests {
     #[test]
     fn picker_falls_back_to_current_then_most_recent() {
         let list = [s("a", false, 10), s("b", false, 90)];
-        assert_eq!(pick_session(&list, Some("a")), Some(0));
+        assert_eq!(pick_session(&list, Some(0)), Some(0));
         assert_eq!(pick_session(&list, None), Some(1));
         assert_eq!(pick_session(&[], None), None);
     }
@@ -222,26 +249,27 @@ mod tests {
     #[test]
     fn the_current_player_wins_a_tie_regardless_of_enumeration_order() {
         let mut players = [s("music", true, 80), s("browser", true, 80)];
-        assert_eq!(pick_session(&players, Some("music")), Some(0));
+        assert_eq!(pick_session(&players, Some(0)), Some(0));
         players.reverse();
-        assert_eq!(pick_session(&players, Some("music")), Some(1));
+        assert_eq!(pick_session(&players, Some(1)), Some(1));
         players[0].last_active_ms += 1;
-        assert_eq!(pick_session(&players, Some("music")), Some(0));
+        assert_eq!(pick_session(&players, Some(1)), Some(0));
     }
 
     #[test]
-    fn a_case_change_does_not_lose_the_current_application() {
-        let list = [s("Tunes.EXE", false, 1), s("other", false, 2)];
-        assert_eq!(pick_session(&list, Some("tunes.exe")), Some(0));
-        assert_eq!(pick_session(&list, Some("closed")), Some(1));
+    fn the_exact_current_tab_wins_ties_even_for_the_preferred_player() {
+        let list = [s("Tunes.EXE", true, 1), s("Tunes.EXE", true, 1), s("other", true, 2)];
+        assert_eq!(automatic(&list, "tunes.exe", Some(0)), Some(0));
+        assert_eq!(automatic(&list, "tunes.exe", Some(1)), Some(1));
+        assert_eq!(pick_session(&list, Some(1)), Some(2));
     }
 
     #[test]
     fn a_paused_current_session_does_not_win_against_active_playback() {
         let list = [s("browser", false, 100), s("music", true, 2), s("other", true, 1)];
-        assert_eq!(pick_session(&list, Some("browser")), Some(1));
+        assert_eq!(pick_session(&list, Some(0)), Some(1));
         assert_eq!(pick_session(&list, None), Some(1));
-        assert_eq!(pick_session(&[], Some("browser")), None);
+        assert_eq!(pick_session(&[], Some(0)), None);
     }
 
     #[test]

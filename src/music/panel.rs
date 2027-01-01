@@ -723,6 +723,7 @@ impl Panel for MusicPanel {
     fn on_open(&mut self, ctx: &mut Ctx) {
         self.maybe_fetch_lyrics(ctx);
         if self.snap.is_none() {
+            self.svc.recheck();
             self.places = empty::places(ctx.dev, &ctx.cfg.music.player, ctx.cfg.taskbar.pinned.as_deref().unwrap_or_default(), ctx.cfg.music.icons_only);
         }
     }
