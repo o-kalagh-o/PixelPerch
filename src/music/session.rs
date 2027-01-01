@@ -1,11 +1,12 @@
 //! Media sessions from Windows' media controls (GSMTC): every app that shows
 //! up in the Windows volume flyout — browser tabs, Spotify, media players.
 //!
-//! All WinRT work happens on threadpool/MTA threads; the UI thread only gets
+//! All discovery runs off the UI thread; the UI thread only gets
 //! `AppEvent::Media` snapshots and calls `act` for buttons (non-blocking).
 
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, Weak};
@@ -17,18 +18,21 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionPlaybackInfo as PlaybackInfo,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
+    IGlobalSystemMediaTransportControlsSessionManagerStatics as ManagerStatics,
 };
 use windows::Storage::Streams::DataReader;
-use windows::Win32::Foundation::{E_POINTER, ERROR_TIMEOUT};
+use windows::Win32::Foundation::{E_FAIL, E_POINTER, ERROR_TIMEOUT, HANDLE, S_OK};
+use windows::Win32::System::Com::{COWAIT_DISPATCH_WINDOW_MESSAGES, CoWaitForMultipleHandles};
 use windows::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount64};
-use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
-use windows::core::{Error, Result, RuntimeType};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED, RoGetActivationFactory, RoInitialize, RoUninitialize};
+use windows::core::{Error, HSTRING, Interface, Result, RuntimeName, RuntimeType};
 use windows_future::{AsyncOperationCompletedHandler, AsyncStatus, IAsyncOperation};
 
 use super::debug::{self, Trace, Triggers};
 use super::newsong::NewSong;
 use super::timeline::{ART_RETRIES, Playback, SessionState, art_retry_due, automatic, choose_art, held};
-use super::{MediaSnapshot, MusicAction};
+use super::{MediaSnapshot, MusicAction, wasapi};
 use crate::events::{AppEvent, EventSender};
 use crate::log;
 
@@ -80,6 +84,7 @@ struct Tracked {
 #[derive(Default)]
 struct State {
     manager: Option<Managed>,
+    wasapi: Option<wasapi::Fallback>,
     sessions: Vec<Tracked>,
     /// The track the picture is for.
     art_key: Option<(Session, String, String)>,
@@ -99,10 +104,11 @@ const ART_RETRY_MS: u64 = 700;
 
 /// The session buttons act on, kept apart so the UI never waits on `State`.
 #[derive(Default)]
-struct Shown {
-    session: Option<Session>,
-    start_ticks: i64,
-    duration_ms: u64,
+enum Shown {
+    #[default]
+    Empty,
+    Wasapi,
+    Gsmtc { session: Session, start_ticks: i64, duration_ms: u64 },
 }
 
 struct Shared {
@@ -169,7 +175,10 @@ impl MusicService {
     pub fn act(&self, a: MusicAction) {
         if a == MusicAction::Switch {
             if let Ok(mut from) = self.shared.switch_from.lock() {
-                *from = self.shared.shown.lock().ok().and_then(|shown| shown.session.clone());
+                *from = self.shared.shown.lock().ok().and_then(|shown| match &*shown {
+                    Shown::Gsmtc { session, .. } => Some(session.clone()),
+                    _ => None,
+                });
                 self.shared.request("switch");
             }
             return;
@@ -180,14 +189,22 @@ impl MusicService {
 
 fn act_on(shared: &Shared, a: MusicAction) {
     let Ok(shown) = shared.shown.lock() else { return };
-    let Some(s) = &shown.session else { return };
+    let (session, start_ticks, duration_ms) = match &*shown {
+        Shown::Empty => return,
+        Shown::Wasapi => {
+            drop(shown);
+            return wasapi::press(a);
+        }
+        Shown::Gsmtc { session, start_ticks, duration_ms } => (session.clone(), *start_ticks, *duration_ms),
+    };
+    drop(shown);
     let r = match a {
-        MusicAction::PlayPause => s.TryTogglePlayPauseAsync().map(drop),
-        MusicAction::Next => s.TrySkipNextAsync().map(drop),
-        MusicAction::Prev => s.TrySkipPreviousAsync().map(drop),
+        MusicAction::PlayPause => session.TryTogglePlayPauseAsync().map(drop),
+        MusicAction::Next => session.TrySkipNextAsync().map(drop),
+        MusicAction::Prev => session.TrySkipPreviousAsync().map(drop),
         MusicAction::Seek(f) => {
-            let ms = (f.clamp(0.0, 1.0) as f64 * shown.duration_ms as f64) as i64;
-            s.TryChangePlaybackPositionAsync(shown.start_ticks + ms * TICKS_PER_MS).map(drop)
+            let ms = (f.clamp(0.0, 1.0) as f64 * duration_ms as f64) as i64;
+            session.TryChangePlaybackPositionAsync(start_ticks + ms * TICKS_PER_MS).map(drop)
         }
         MusicAction::Switch => return,
     };
@@ -290,7 +307,8 @@ fn run(weak: Weak<Shared>, requests: Receiver<()>) {
     let mut report = Report::default();
     let mut initialized = false;
     loop {
-        let deadline = retry.due.into_iter().chain(state.art_due).min();
+        let poll_due = state.wasapi.as_ref().map(|fallback| fallback.due);
+        let deadline = retry.due.into_iter().chain(state.art_due).chain(poll_due).min();
         match deadline {
             Some(due) => {
                 if requests.recv_timeout(due.saturating_duration_since(Instant::now())) == Err(RecvTimeoutError::Disconnected) {
@@ -314,24 +332,29 @@ fn run(weak: Weak<Shared>, requests: Receiver<()>) {
             triggers.insert("art", 1);
             state.art_due = None;
         }
-        if triggers.is_empty() { continue; }
-        report.failed = false;
-        report.lost_manager = false;
-        if !initialized {
-            initialized = report.read("RoInitialize(MTA)", unsafe { RoInitialize(RO_INIT_MULTITHREADED) }).is_some();
-            if initialized { debug::record("RoInitialize(MTA) OK"); }
+        if !triggers.is_empty() {
+            report.failed = false;
+            report.lost_manager = false;
+            if !initialized {
+                let result = attempt("RoInitialize(MTA)", unsafe { RoInitialize(RO_INIT_MULTITHREADED) });
+                initialized = report.read("RoInitialize(MTA)", result).is_some();
+            }
+            if initialized {
+                refresh(&weak, &mut state, &mut report);
+            }
+            if report.lost_manager {
+                state.manager = None;
+            }
+            if retry.attempt > 0 && !report.failed {
+                report.note("recovered", "refresh succeeded");
+            }
+            report.trace.finish(triggers);
+            retry.finish(Instant::now(), report.failed);
         }
-        if initialized {
-            refresh(&weak, &mut state, &mut report);
+        if let Some(fallback) = &mut state.wasapi && (opened || Instant::now() >= fallback.due) {
+            let snapshot = fallback.poll();
+            publish(&weak, &mut state, snapshot.map(|snap| (snap, 0)));
         }
-        if report.lost_manager {
-            state.manager = None;
-        }
-        if retry.attempt > 0 && !report.failed {
-            report.note("recovered", "refresh succeeded");
-        }
-        report.trace.finish(triggers);
-        retry.finish(Instant::now(), report.failed);
     }
     drop(state);
     if initialized {
@@ -392,12 +415,60 @@ impl Drop for Tracked {
     }
 }
 
+fn attempt<T>(name: &str, result: Result<T>) -> Result<T> {
+    let code = result.as_ref().err().map_or(S_OK, Error::code);
+    debug::record(format_args!("{name} {code:?}"));
+    result
+}
+
+fn sta_manager() -> Result<Manager> {
+    let factory: ManagerStatics = attempt("RoGetActivationFactory(STA, ManagerStatics)", unsafe {
+        RoGetActivationFactory(&HSTRING::from(<Manager as RuntimeName>::NAME))
+    })?;
+    let request: IAsyncOperation<Manager> = attempt("manager RequestAsync(STA)", unsafe {
+        let mut raw = std::ptr::null_mut();
+        (factory.vtable().RequestAsync)(factory.as_raw(), &mut raw).and_then(|| windows_core::imp::from_abi(raw))
+    })?;
+    if request.Status()? == AsyncStatus::Started {
+        let event = unsafe { CreateEventW(None, true, false, None)? };
+        let signal = Arc::new(unsafe { OwnedHandle::from_raw_handle(event.0) });
+        let done = signal.clone();
+        request.SetCompleted(&AsyncOperationCompletedHandler::new(move |_, _| unsafe {
+            SetEvent(HANDLE(done.as_raw_handle()))
+        }))?;
+        let wait = unsafe { CoWaitForMultipleHandles(COWAIT_DISPATCH_WINDOW_MESSAGES.0 as u32, 5000, &[event]) };
+        if let Err(error) = wait && request.Status()? == AsyncStatus::Started {
+            let _ = request.Cancel();
+            return Err(error);
+        }
+    }
+    request.GetResults()
+}
+
+fn request_manager(try_sta: bool) -> Result<Manager> {
+    let primary = attempt("manager RequestAsync(MTA)", Manager::RequestAsync())
+        .and_then(|request| attempt("manager RequestAsync completion(MTA)", wait_for(request)));
+    if primary.is_ok() || !try_sta { return primary; }
+    let (send, receive) = mpsc::sync_channel(1);
+    std::thread::Builder::new().name("music-sta".into()).spawn(move || {
+        let result = attempt("RoInitialize(STA)", unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }).and_then(|()| {
+            let result = sta_manager();
+            unsafe { RoUninitialize() };
+            result
+        });
+        let _ = send.send(result);
+    }).map_err(|_| Error::from_hresult(E_FAIL))?;
+    attempt("manager STA result", receive.recv_timeout(Duration::from_secs(6))
+        .unwrap_or_else(|_| Err(Error::from_hresult(ERROR_TIMEOUT.to_hresult()))))
+}
+
 fn init(state: &mut State, weak: &Weak<Shared>, report: &mut Report) -> Option<Manager> {
     if state.manager.is_none() {
-        debug::record("manager RequestAsync starting");
-        let request = report.read("manager RequestAsync", Manager::RequestAsync())?;
-        let manager = report.read("manager RequestAsync completion", wait_for(request))?;
-        debug::record("manager RequestAsync OK");
+        let manager = report.read("manager activation", request_manager(state.wasapi.is_none()))?;
+        if state.wasapi.take().is_some() {
+            debug::record("GSMTC recovered; WASAPI fallback stopped");
+            publish(weak, state, None);
+        }
         report.note("manager", "created");
         state.manager = Some(Managed { manager, listeners: Listeners::new() });
     }
@@ -520,7 +591,13 @@ fn fallback(unknown: &mut Vec<usize>, current: Option<usize>) -> Option<usize> {
 }
 
 fn refresh(weak: &Weak<Shared>, state: &mut State, report: &mut Report) {
-    let Some(manager) = init(state, weak, report) else { return };
+    let Some(manager) = init(state, weak, report) else {
+        if state.manager.is_none() && state.wasapi.is_none() {
+            reconcile(state, Some(Vec::new()));
+            state.wasapi = Some(wasapi::Fallback::start());
+        }
+        return;
+    };
     let list = enumerate(&manager, report);
     let current = match manager.GetCurrentSession() {
         Err(error) if error.code() == E_POINTER => None,
@@ -598,12 +675,13 @@ fn publish(weak: &Weak<Shared>, state: &mut State, built: Option<(MediaSnapshot,
     let Some(shared) = weak.upgrade() else { return };
     let Ok(mut shown) = shared.shown.lock() else { return };
     *shown = match &built {
-        Some((snap, start_ticks)) => Shown {
-            session: Some(state.sessions[snap.player].session.clone()),
+        Some((snap, _)) if snap.wasapi => Shown::Wasapi,
+        Some((snap, start_ticks)) => Shown::Gsmtc {
+            session: state.sessions[snap.player].session.clone(),
             start_ticks: *start_ticks,
             duration_ms: snap.duration_ms,
         },
-        None => Shown::default(),
+        None => Shown::Empty,
     };
     drop(shown);
     let snap = built.map(|(snap, _)| snap);
@@ -716,6 +794,7 @@ fn snapshot(st: &mut State, index: usize, playback: Playback, info: Option<&Play
         }
     }
     let told = MediaSnapshot {
+        wasapi: false,
         app_id,
         title,
         artist,
@@ -810,6 +889,26 @@ mod tests {
         assert!(state.art.is_some() && matches!(state.last_sent, Some(Some(_))));
         assert!(reconcile(&mut state, Some(Vec::new())));
         assert!(state.art.is_none());
+    }
+
+    #[test]
+    fn unchanged_audio_polls_keep_media_keys_without_redrawing() {
+        let (tx, events) = EventSender::new(Default::default());
+        let (wake, _requests) = mpsc::sync_channel(1);
+        let shared = Arc::new(Shared {
+            tx, wake, shown: Mutex::default(), pending: Mutex::default(), switch_from: Mutex::default(),
+        });
+        let weak = Arc::downgrade(&shared);
+        let mut state = State::default();
+        let snap = MediaSnapshot { wasapi: true, playing: true, ..Default::default() };
+        publish(&weak, &mut state, Some((snap.clone(), 0)));
+        publish(&weak, &mut state, Some((snap, 0)));
+        assert!(matches!(*shared.shown.lock().unwrap(), Shown::Wasapi));
+        assert!(matches!(events.try_recv(), Ok(AppEvent::Media(Some(_)))));
+        assert!(events.try_recv().is_err());
+        publish(&weak, &mut state, None);
+        assert!(matches!(*shared.shown.lock().unwrap(), Shown::Empty));
+        assert!(matches!(events.try_recv(), Ok(AppEvent::Media(None))));
     }
 
     #[test]

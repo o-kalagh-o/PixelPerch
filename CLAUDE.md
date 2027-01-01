@@ -671,10 +671,19 @@ New in 1.4.0 (2026-12-22):
   a successful empty scan clears them. Unknown status is a last resort, not a
   reason to skip an otherwise readable session. The UI drains startup events
   after attaching the window, and opening the empty tab forces a fresh snapshot.
+  When requesting the manager fails, try its statics factory on a separate STA
+  with a COM-aware wait. If both fail, the same worker checks WASAPI render
+  sessions every two seconds, separately from the bounded GSMTC retries. A
+  working manager stops the poll even when it has no sessions. Music shows
+  the audio process's window title and icon (also trying a window of the same
+  executable for browsers), never sends window titles to lyrics search, and
+  uses global media keys without seeking. A previously active session can stay
+  paused while its window and audio session remain. Opening Music retries GSMTC.
   On this diagnostic branch, non-Store builds append `music-debug.log` beside
   the exe and also in `data` for portable copies. Each file resets at 256 KiB.
   It includes refresh causes (repeats counted together), HRESULTs, app IDs,
-  status, selection, title and artist. Redact it before sharing. Compare each
+  status, selection, GSMTC title and artist, and fallback activation and PID.
+  Redact it before sharing. Compare each
   player with Windows media controls: a notification alone doesn't mean Windows
   exposes a session.
 - **Search:** an open app comes forward instead of starting twice

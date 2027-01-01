@@ -159,14 +159,28 @@ impl Audio {
 
     /// The default speakers' live app sessions, without Windows' own sounds.
     fn sessions(&self) -> Vec<(Session, ISimpleAudioVolume)> {
-        let read = || -> Result<Vec<(Session, ISimpleAudioVolume)>> {
-            let device = unsafe { self.enumerator.GetDefaultAudioEndpoint(eRender, eConsole)? };
-            let manager: IAudioSessionManager2 = unsafe { device.Activate(CLSCTX_ALL, None)? };
-            let list = unsafe { manager.GetSessionEnumerator()? };
-            let n = unsafe { list.GetCount()? };
-            Ok((0..n).filter_map(|i| session(unsafe { list.GetSession(i) }.ok()?.cast().ok()?)).collect())
-        };
-        read().unwrap_or_default()
+        unsafe { self.enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+            .and_then(|device| read_sessions(&device, session)).unwrap_or_default()
+    }
+
+    pub fn playback(&self, previous: Option<u32>) -> Result<Vec<(u32, bool, f32)>> {
+        let devices = unsafe { self.enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)? };
+        let mut streams = Vec::new();
+        for index in 0..unsafe { devices.GetCount()? } {
+            let Ok(device) = (unsafe { devices.Item(index) }) else { continue };
+            if let Ok(rows) = read_sessions(&device, |control| unsafe {
+                let state = control.GetState().ok()?;
+                if state == AudioSessionStateExpired || control.IsSystemSoundsSession() == S_OK { return None; }
+                let pid = control.GetProcessId().ok()?;
+                let active = state == AudioSessionStateActive;
+                if pid == 0 || pid == std::process::id() || (!active && previous != Some(pid)) { return None; }
+                let peak = control.cast::<IAudioMeterInformation>().and_then(|meter| meter.GetPeakValue()).unwrap_or_default();
+                Some((pid, active, peak))
+            }) {
+                streams.extend(rows);
+            }
+        }
+        Ok(streams)
     }
 
     pub fn list_outputs(&self) -> Vec<Output> {
@@ -181,6 +195,15 @@ impl Audio {
                 Some(Output { default: default.as_deref() == Some(id.as_str()), id, name })
             })
             .collect()
+    }
+}
+
+fn read_sessions<T>(device: &IMMDevice, read: impl Fn(IAudioSessionControl2) -> Option<T>) -> Result<Vec<T>> {
+    unsafe {
+        let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
+        let list = manager.GetSessionEnumerator()?;
+        let count = list.GetCount()?;
+        Ok((0..count).filter_map(|index| read(list.GetSession(index).ok()?.cast().ok()?)).collect())
     }
 }
 

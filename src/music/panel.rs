@@ -162,6 +162,7 @@ fn wave_phase(now_ms: u64) -> f32 {
 /// Optimistic local change after a button press, so the panel reacts
 /// before the app reports back; the next snapshot replaces it.
 fn local_update(s: &mut MediaSnapshot, a: MusicAction, now: u64) {
+    if s.wasapi { return; }
     match a {
         MusicAction::PlayPause => {
             s.position_ms = estimate_position(s, now);
@@ -614,7 +615,7 @@ impl MusicPanel {
 
     /// Asks LRCLIB once per track, only when lyrics are turned on.
     fn maybe_fetch_lyrics(&mut self, ctx: &Ctx) {
-        self.lyrics_on = ctx.cfg.music.lyrics;
+        self.lyrics_on = ctx.cfg.music.lyrics && self.snap.as_ref().is_none_or(|snap| !snap.wasapi);
         self.closed_lyrics_on = ctx.cfg.music.closed_lyrics;
         self.pin_closed_lyrics = ctx.cfg.music.pin_closed_lyrics;
         let Some(s) = &self.snap else { return };
@@ -722,8 +723,10 @@ impl Panel for MusicPanel {
 
     fn on_open(&mut self, ctx: &mut Ctx) {
         self.maybe_fetch_lyrics(ctx);
-        if self.snap.is_none() {
+        if self.snap.as_ref().is_none_or(|snap| snap.wasapi) {
             self.svc.recheck();
+        }
+        if self.snap.is_none() {
             self.places = empty::places(ctx.dev, &ctx.cfg.music.player, ctx.cfg.taskbar.pinned.as_deref().unwrap_or_default(), ctx.cfg.music.icons_only);
         }
     }
@@ -1097,6 +1100,14 @@ mod tests {
     }
 
     #[test]
+    fn global_media_keys_wait_for_the_audio_session_to_change() {
+        let mut snap = MediaSnapshot { wasapi: true, playing: true, ..Default::default() };
+        local_update(&mut snap, MusicAction::PlayPause, 5_000);
+        assert!(snap.playing);
+        assert_eq!(snap.updated_at_ms, 0);
+    }
+
+    #[test]
     fn skipping_restarts_the_bar_at_once() {
         for a in [MusicAction::Next, MusicAction::Prev] {
             let mut s = MediaSnapshot {
@@ -1199,6 +1210,7 @@ mod tests {
         let (tx, _rx) = EventSender::new(Default::default());
         let mut m = MusicPanel::new(tx);
         m.snap = Some(MediaSnapshot {
+            wasapi: false,
             app_id: String::new(),
             title: "Evening over the hills".into(),
             artist: "The Paper Lanterns".into(),

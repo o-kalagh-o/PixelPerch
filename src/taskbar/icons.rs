@@ -187,6 +187,10 @@ pub fn has_icon(exe: &str) -> bool {
 
 /// The icon window `hwnd` shows in its title bar and Alt+Tab, at most `px`.
 fn window_icon(dev: &RenderDevice, hwnd: isize, px: i32) -> Result<ID2D1Bitmap1> {
+    icon_bitmap(dev, window_icon_handle(hwnd)?, px.max(1) as u32)
+}
+
+pub fn window_icon_handle(hwnd: isize) -> Result<HICON> {
     let h = HWND(hwnd as *mut _);
     let ask = |size: usize| {
         let mut icon = 0usize;
@@ -196,7 +200,7 @@ fn window_icon(dev: &RenderDevice, hwnd: isize, px: i32) -> Result<ID2D1Bitmap1>
     let class = |which| Some(unsafe { GetClassLongPtrW(h, which) }).filter(|&i| i != 0);
     let icon = ICON_SIZES.into_iter().find_map(ask).or_else(|| class(GCLP_HICON)).or_else(|| class(GCLP_HICONSM)).ok_or_else(|| windows::core::Error::from_hresult(E_FAIL))?;
     // The icon stays the window's.
-    icon_bitmap(dev, HICON(icon as *mut _), px.max(1) as u32)
+    Ok(HICON(icon as *mut _))
 }
 
 /// Whether an app whose window had no icon is due to be asked again, after

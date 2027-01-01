@@ -3,7 +3,7 @@
 
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA, IWICBitmapFrameDecode,
-    IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapPaletteTypeMedianCut,
+    IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapPaletteTypeMedianCut,
     WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, GetHGlobalFromStream};
@@ -24,8 +24,12 @@ pub fn to_png(bytes: &[u8]) -> Result<Vec<u8>> {
     if is_png(bytes) {
         return Ok(bytes.to_vec());
     }
+    let (wic, frame) = unsafe { decode(bytes)? };
+    encode_png(&wic, &frame)
+}
+
+pub fn encode_png(wic: &IWICImagingFactory, frame: &IWICBitmapSource) -> Result<Vec<u8>> {
     unsafe {
-        let (wic, frame) = decode(bytes)?;
         let stream = CreateStreamOnHGlobal(Default::default(), true)?;
         let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
         encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
@@ -33,7 +37,7 @@ pub fn to_png(bytes: &[u8]) -> Result<Vec<u8>> {
         encoder.CreateNewFrame(&mut out_frame, std::ptr::null_mut())?;
         let out_frame = out_frame.ok_or_else(windows::core::Error::empty)?;
         out_frame.Initialize(None)?;
-        out_frame.WriteSource(&frame, std::ptr::null())?;
+        out_frame.WriteSource(frame, std::ptr::null())?;
         out_frame.Commit()?;
         encoder.Commit()?;
         let g = GetHGlobalFromStream(&stream)?;
